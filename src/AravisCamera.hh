@@ -43,6 +43,9 @@ namespace karabo {
 
         virtual void postReconfigure() override;
 
+        virtual void onTimeUpdate(unsigned long long id, unsigned long long sec, unsigned long long frac,
+                                  unsigned long long period) override;
+
        protected:
         bool m_is_base_class; // False for derived classes
         bool m_is_gv_device;  // True for GEV cameras
@@ -158,6 +161,10 @@ namespace karabo {
         template <class T>
         void writeOutputChannels(const void* data, gint width, gint height, const karabo::data::Timestamp& ts);
         void updateFrameRate();
+
+        bool m_autoTriggerEnable;
+        unsigned char m_autoTriggerDelay;
+        bool setupAutoTrigger(karabo::data::Hash& h);
 
         Result getBoolFeature(const std::string& feature, bool& value);
         Result getStringFeature(const std::string& feature, std::string& value);
