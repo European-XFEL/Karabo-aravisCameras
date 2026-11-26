@@ -40,6 +40,13 @@ namespace karabo {
         const std::vector<std::string> supportedModels = {"SCMOS"};
         OVERWRITE_ELEMENT(expected).key("supportedModels").setNewDefaultValue(supportedModels).commit();
 
+        OVERWRITE_ELEMENT(expected)
+              .key("autoTrigger.enable")
+              // auto-trigger is not implemented yet; it might be possible by overwriting setupAutoTrigger()
+              .setNewDescription("Not implemented")
+              .setNowReadOnly()
+              .commit();
+
         STRING_ELEMENT(expected)
               .key("pixelSize")
               .alias("PixelSize")

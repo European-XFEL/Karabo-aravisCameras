@@ -161,6 +161,32 @@ namespace karabo {
               .allowedStates(State::ERROR)
               .commit();
 
+        NODE_ELEMENT(expected).key("autoTrigger").displayedName("Auto Trigger").commit();
+
+        BOOL_ELEMENT(expected)
+              .key("autoTrigger.enable")
+              .displayedName("Auto-Trigger Enable")
+              .description(
+                    "Select this to acquire images synchronized with the XFEL beam, without the need of a hardware "
+                    "trigger. The delay with respect to the train boundary can also be set.")
+              .assignmentOptional()
+              .defaultValue(false)
+              .reconfigurable()
+              .allowedStates(State::UNKNOWN, State::ON)
+              .commit();
+
+        UINT8_ELEMENT(expected)
+              .key("autoTrigger.delay")
+              .displayedName("Auto-Trigger Delay")
+              .description("Delay of the image acquisition with respect to the train boundary.")
+              .assignmentOptional()
+              .defaultValue(0)
+              .maxInc(99)
+              .unit(Unit::SECOND)
+              .metricPrefix(MetricPrefix::MILLI)
+              .reconfigurable()
+              .commit();
+
         NODE_ELEMENT(expected).key("frameRate").displayedName("Frame Rate").commit();
 
         BOOL_ELEMENT(expected)
@@ -631,6 +657,8 @@ namespace karabo {
           m_poll_timer(EventLoop::getIOService()),
           m_is_acquiring(false),
           m_outputStrand(karabo::data::Configurator<Strand>::create("Strand", Hash())),
+          m_autoTriggerEnable(config.get<bool>("autoTrigger.enable")),
+          m_autoTriggerDelay(config.get<unsigned char>("autoTrigger.delay")),
           m_errorCount(0ull),
           m_lastError(ARV_BUFFER_STATUS_SUCCESS),
           m_counter(0) {
@@ -685,6 +713,18 @@ namespace karabo {
         const bool success = this->updateOutputSchema();
         if (!success) {
             this->updateState(State::ERROR);
+        }
+    }
+
+
+    void AravisCamera::onTimeUpdate(unsigned long long id, unsigned long long sec, unsigned long long frac,
+                                    unsigned long long period) {
+        if (m_is_acquiring && m_autoTriggerEnable) {
+            if (m_autoTriggerDelay > 0.) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(m_autoTriggerDelay));
+            }
+            KARABO_LOG_FRAMEWORK_DEBUG << "### SOFTWARE TRIGGER ###";
+            this->trigger();
         }
     }
 
@@ -1737,6 +1777,14 @@ namespace karabo {
             }
         }
 
+        if (configuration.has("autoTrigger.enable")) {
+            m_autoTriggerEnable = configuration.get<bool>("autoTrigger.enable");
+        }
+
+        if (configuration.has("autoTrigger.delay")) {
+            m_autoTriggerDelay = configuration.get<unsigned char>("autoTrigger.delay");
+        }
+
         if (configuration.has("pixelFormat")) {
             const char* pixelFormat = configuration.get<std::string>("pixelFormat").c_str();
             boost::mutex::scoped_lock camera_lock(m_camera_mtx);
@@ -2135,6 +2183,14 @@ namespace karabo {
             m_imgsToBeAcquired = 0; // unused in continuous mode
         }
 
+        Hash h;
+        const bool is_auto_trigger_enabled = this->get<bool>("autoTrigger.enable");
+        if (is_auto_trigger_enabled) {
+            if (!this->setupAutoTrigger(h)) { // Setup camera for auto-trigger
+                return;                       // Failed to setup
+            }
+        }
+
         {
             boost::mutex::scoped_lock camera_lock(m_camera_mtx);
             arv_camera_start_acquisition(m_camera, &error);
@@ -2148,8 +2204,9 @@ namespace karabo {
         }
 
         m_is_acquiring = true;
-        this->set("status", "Acquisition started");
-        this->updateState(State::ACQUIRING);
+
+        h.set("status", "Acquisition started");
+        this->updateState(State::ACQUIRING, h);
     }
 
 
@@ -2175,13 +2232,14 @@ namespace karabo {
         h.set("latency.min", 0.f);
         h.set("latency.max", 0.f);
 
+        m_is_acquiring = false;
+
         GError* error = nullptr;
         {
             boost::mutex::scoped_lock camera_lock(m_camera_mtx);
             arv_camera_stop_acquisition(m_camera, &error);
         }
         this->clear_stream();
-        m_is_acquiring = false;
         m_errorCount = 0;
         m_lastError = ARV_BUFFER_STATUS_SUCCESS;
         m_timestampErrorCount = 0;
@@ -3216,6 +3274,88 @@ namespace karabo {
         }
 
         return success;
+    }
+
+
+    // Configure the camera for auto-trigger.
+    // The function has been tested for Basler (1st and 2nd gen) and IDS.
+    // It might need specifc implementations for other cameras.
+    bool AravisCamera::setupAutoTrigger(karabo::data::Hash& h) {
+        bool success1;
+        Result success2;
+
+        std::string frameStartSelector = "FrameStart";
+
+        // 1. Disable frame rate
+        const float targetFrameRate = this->get<float>("frameRate.target");
+        success1 = this->set_frame_rate(false, targetFrameRate);
+        if (!success1) {
+            this->acquire_failed_helper("Failed disabling frameRate");
+            return false;
+        }
+        h.set("frameRate.enable", false);
+
+        // 2. Disable trigger (i.e. set trigger mode "Off") for all selectors except "FrameStart"
+        std::string _triggerMode, _triggerSelector;
+        guint n_triggers;
+        const char** triggerSelectorOptions = arv_camera_dup_available_triggers(m_camera, &n_triggers, nullptr);
+        for (unsigned short i = 0; i < n_triggers; ++i) {
+            // Loop over available trigger sources, skip "FrameStart"
+            _triggerSelector = triggerSelectorOptions[i];
+            if (_triggerSelector == frameStartSelector) continue;
+
+            success2 = this->setStringFeature("TriggerSelector", _triggerSelector);
+            if (success2 != Result::SUCCESS) {
+                this->acquire_failed_helper("Failed setting trg selector=" + _triggerSelector);
+                return false;
+            }
+
+            success2 = this->getStringFeature("TriggerMode", _triggerMode);
+            if (success2 != Result::SUCCESS) {
+                this->acquire_failed_helper("Failed getting trg mode for selector " + _triggerSelector);
+                return false;
+            }
+
+            if (_triggerMode == "Off") {
+                // Already disabled
+                continue;
+            }
+
+            _triggerMode = "Off";
+            success2 = this->setStringFeature("TriggerMode", _triggerMode);
+            if (success2 != Result::SUCCESS) {
+                this->acquire_failed_helper("Failed disabling trg selector " + _triggerSelector);
+                return false;
+            }
+        }
+
+        // 3. Set "FrameStart" trigger selector
+        success2 = this->setStringFeature("TriggerSelector", frameStartSelector);
+        if (success2 != Result::SUCCESS) {
+            this->acquire_failed_helper("Failed setting trg selector=" + frameStartSelector);
+            return false;
+        }
+        h.set("triggerSelector", frameStartSelector);
+
+        // 4. Set "Software" trigger source for the "FrameStart" trigger selector
+        std::string triggerSource = "Software";
+        success2 = this->setStringFeature("TriggerSource", triggerSource);
+        if (success2 != Result::SUCCESS) {
+            this->acquire_failed_helper("Failed selecting software trigger for selector " + frameStartSelector);
+            return false;
+        }
+        h.set("triggerSource", triggerSource);
+
+        // 5. Enable trigger (i.e. set trigger mode "On") for the "FrameStart" trigger selector
+        std::string triggerMode = "On";
+        success2 = this->setStringFeature("TriggerMode", triggerMode);
+        if (success2 != Result::SUCCESS) {
+            this->acquire_failed_helper("Failed enabling trigger for selector " + frameStartSelector);
+            return false;
+        }
+        h.set("triggerMode", triggerMode);
+
+        return true;
     }
 
 } // namespace karabo
